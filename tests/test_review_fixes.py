@@ -31,6 +31,7 @@ def test_confirm_save_failure_reverts_lock_and_is_retryable():
     box, order = make_box(store=ExplodingStore())
     box.execute("add_item", {"menu_id": "roll-fish", "quantity": 1})
     box.execute("set_pickup_time", {"time": "6:30 pm"})
+    box.execute("read_order", {})     # confirm gate: fresh read required
     result = box.execute("confirm_order", {})
     assert result.startswith("ERROR:")           # outage -> text, not crash
     assert order.status == "open"                 # lock REVERTED...
@@ -38,6 +39,7 @@ def test_confirm_save_failure_reverts_lock_and_is_retryable():
     # retry (store healed) succeeds - nothing was half-confirmed
     box.store = OrderStore(db_path=__import__("pathlib").Path(
         __import__("tempfile").mkdtemp()) / "h.db")
+    box.execute("read_order", {})     # re-read, then confirm
     result = box.execute("confirm_order", {})
     assert result.startswith("ORDER #") and order.status == "confirmed"
 

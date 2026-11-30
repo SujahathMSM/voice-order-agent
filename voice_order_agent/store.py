@@ -62,10 +62,27 @@ class OrderStore:
         self.db_path = db_path
         self._init_schema()
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path)
-        conn.execute("PRAGMA foreign_keys = ON")
-        return conn
+    def _connect(self):
+        """Commit AND close (the review was right: `with sqlite3.connect()`
+        only handles the transaction - the connection stays open, which
+        locks the file on Windows and blocks the kitchen poller's threads).
+        WAL + busy_timeout because metrics threads write while the kitchen
+        page polls every 3s."""
+        from contextlib import contextmanager
+
+        @contextmanager
+        def cm():
+            conn = sqlite3.connect(self.db_path, timeout=10)
+            try:
+                conn.execute("PRAGMA foreign_keys = ON")
+                conn.execute("PRAGMA journal_mode = WAL")
+                conn.execute("PRAGMA busy_timeout = 5000")
+                yield conn
+                conn.commit()
+            finally:
+                conn.close()
+
+        return cm()
 
     def _init_schema(self) -> None:
         with self._connect() as conn:

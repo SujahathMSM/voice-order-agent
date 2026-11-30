@@ -7,160 +7,130 @@ from .order import Order
 
 MENU = load_menu()  # id -> item dict, loaded once
 
-# What the LLM sees: names + argument descriptions. Nothing else.
-TOOLS_SPEC = [
+
+# ---------------------------------------------------------------------------
+# THE ONE TOOL REGISTRY. Two consumers, zero drift BY CONSTRUCTION:
+#   - TOOLS_SPEC (below) -> text agent + eval (Mistral API JSON schema)
+#   - voice_agent.make_tools -> LiveKit raw_schema built from the same dicts
+# The registry owns every word the LLM reads about a tool, in both runtimes.
+# ---------------------------------------------------------------------------
+TOOL_REGISTRY: list[dict] = [
     {
-        "type": "function",
-        "function": {
-            "name": "search_menu",
-            "description": "Search the menu by what the caller said. Use when they ask "
-                           "about items, prices, ingredients, or when a dish name is unclear. "
-                           "Returns the top matches with ids, prices and details.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "query": {"type": "string", "description": "What the caller said/asked about."},
-                },
-                "required": ["query"],
-            },
-        },
+        "name": "search_menu",
+        "description": "Search the menu by what the caller said. Use when they "
+                       "ask about items, prices, ingredients, or when a dish "
+                       "name is unclear.",
+        "parameters": {"type": "object", "required": ["query"], "properties": {
+            "query": {"type": "string",
+                      "description": "What the caller said/asked about."}}},
     },
     {
-        "type": "function",
-        "function": {
-            "name": "add_item",
-            "description": "Add a menu item to the order. Use only menu ids that came "
-                           "from search_menu results or the caller confirmed.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "menu_id": {"type": "string", "description": "Menu item id, e.g. 'roll-fish'."},
-                    "quantity": {"type": "integer", "description": "How many. Default 1."},
-                    "options": {"type": "array", "items": {"type": "string"},
-                                "description": "Modifiers like 'extra hot', 'coke'."},
-                },
-                "required": ["menu_id"],
-            },
-        },
+        "name": "add_item",
+        "description": "Add a menu item to the order. Use only menu ids from "
+                       "search_menu results or that the caller confirmed.",
+        "parameters": {"type": "object", "required": ["menu_id"], "properties": {
+            "menu_id": {"type": "string",
+                        "description": "Menu item id, e.g. 'roll-fish'."},
+            "quantity": {"type": "integer",
+                         "description": "How many. Default 1, max 99."},
+            "options": {"type": "array", "items": {"type": "string"},
+                        "description": "Modifiers like 'extra hot', 'coke'."}}},
     },
     {
-        "type": "function",
-        "function": {
-            "name": "update_item",
-            "description": "Change the quantity or add options on an existing order line.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "line_id": {"type": "integer", "description": "The line number in the order."},
-                    "quantity": {"type": "integer", "description": "New quantity (at least 1)."},
-                    "add_options": {"type": "array", "items": {"type": "string"}},
-                },
-                "required": ["line_id"],
-            },
-        },
+        "name": "update_item",
+        "description": "Change the quantity or add options on an existing "
+                       "order line ('make it four').",
+        "parameters": {"type": "object", "required": ["line_id"], "properties": {
+            "line_id": {"type": "integer",
+                        "description": "The line number in the order."},
+            "quantity": {"type": "integer",
+                         "description": "New quantity (1-99), or omit."},
+            "add_options": {"type": "array", "items": {"type": "string"},
+                            "description": "Extra options to add to the line."}}},
     },
     {
-        "type": "function",
-        "function": {
-            "name": "remove_item",
-            "description": "Remove an order line entirely.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "line_id": {"type": "integer", "description": "The line number to remove."},
-                },
-                "required": ["line_id"],
-            },
-        },
+        "name": "remove_item",
+        "description": "Remove an order line entirely.",
+        "parameters": {"type": "object", "required": ["line_id"], "properties": {
+            "line_id": {"type": "integer",
+                        "description": "The line number to remove."}}},
     },
     {
-        "type": "function",
-        "function": {
-            "name": "filter_menu",
-            "description": "Filter the WHOLE menu by exact fields. Use for questions like "
-                           "'anything without onions?', 'what is vegetarian?', 'nothing spicy'. "
-                           "Returns all matching items. Do not use search_menu for these.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "no_onions": {"type": "boolean", "description": "Only items without onions."},
-                    "veg_only": {"type": "boolean", "description": "Only vegetarian items."},
-                    "max_spicy": {"type": "integer", "description": "Only items with spicy <= this (0-3)."},
-                },
-            },
-        },
+        "name": "replace_item",
+        "description": "Swap an existing order line for a DIFFERENT dish "
+                       "(menu_id changes): 'change the sandwiches to deviled "
+                       "chicken'. Same-dish edits use update_item. Old dish's "
+                       "options are discarded unless you set new ones.",
+        "parameters": {"type": "object",
+                       "required": ["line_id", "new_menu_id"], "properties": {
+            "line_id": {"type": "integer",
+                        "description": "The line number to change."},
+            "new_menu_id": {"type": "string",
+                            "description": "Menu id of the replacement dish."},
+            "quantity": {"type": "integer",
+                         "description": "New quantity, or omit to keep."},
+            "options": {"type": "array", "items": {"type": "string"},
+                        "description": "Options for the new dish."}}},
     },
     {
-        "type": "function",
-        "function": {
-            "name": "replace_item",
-            "description": "Swap an existing order line for a DIFFERENT dish "
-                           "(menu_id changes): 'change the sandwiches to deviled "
-                           "chicken', 'make the fried rice a seafood one'. Does NOT "
-                           "change quantity/options unless given. For same-dish "
-                           "quantity/option edits use update_item.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "line_id": {"type": "integer"},
-                    "new_menu_id": {"type": "string"},
-                    "quantity": {"type": "integer"},
-                    "options": {"type": "array", "items": {"type": "string"}},
-                },
-                "required": ["line_id", "new_menu_id"],
-            },
-        },
+        "name": "filter_menu",
+        "description": "Filter the WHOLE menu by exact fields. Use for "
+                       "questions like 'anything without onions?', 'what is "
+                       "vegetarian?', 'nothing spicy'. Not for similarity "
+                       "searches.",
+        "parameters": {"type": "object", "properties": {
+            "no_onions": {"type": "boolean",
+                          "description": "Only items without onions."},
+            "veg_only": {"type": "boolean",
+                          "description": "Only vegetarian items."},
+            "max_spicy": {"type": "integer",
+                          "description": "Only items with spicy <= this (0-3)."}}},
     },
     {
-        "type": "function",
-        "function": {
-            "name": "read_order",
-            "description": "Read the CURRENT order state: every line, quantity, options, "
-                           "line number and total. ALWAYS call this before reading an "
-                           "order back to the caller, and describe the order ONLY from "
-                           "its result - never from memory of the conversation.",
-            "parameters": {"type": "object", "properties": {}},
-        },
+        "name": "read_order",
+        "description": "Read the current order state: every line with its "
+                       "line number, quantity, options and total. ALWAYS call "
+                       "before reading the order back to the caller, and "
+                       "always speak the numbers THIS tool returns.",
+        "parameters": {"type": "object", "properties": {}},
     },
     {
-        "type": "function",
-        "function": {
-            "name": "set_pickup_time",
-            "description": "Set when the caller will pick up the order. Normalize "
-                           "what they said ('six thirty', 'around 7 PM') into 12h or "
-                           "24h clock time, e.g. '6:30 PM' or '18:30'.",
-            "parameters": {
-                "type": "object",
-                "properties": {"time": {"type": "string"}},
-                "required": ["time"],
-            },
-        },
+        "name": "set_pickup_time",
+        "description": "Set when the caller will pick up. Normalize what they "
+                       "said into clock time, e.g. '6:30 PM' or '18:30'. A bare "
+                       "hour like '7' is ambiguous - ask AM or PM first.",
+        "parameters": {"type": "object", "required": ["time"], "properties": {
+            "time": {"type": "string",
+                     "description": "Normalized clock time like '6:30 PM'."}}},
     },
     {
-        "type": "function",
-        "function": {
-            "name": "note_frustration",
-            "description": "Call ONCE when you detect the caller struggling: they say "
-                           "'what?', 'sorry?', 'repeat', ask you to slow down, or "
-                           "correct you twice in a row. Give a short reason. After "
-                           "calling this, switch to slow step-by-step mode.",
-            "parameters": {
-                "type": "object",
-                "properties": {"reason": {"type": "string"}},
-                "required": ["reason"],
-            },
-        },
+        "name": "note_frustration",
+        "description": "Call ONCE when you detect the caller struggling "
+                       "('what?', 'repeat', asks to slow down, corrects you "
+                       "twice in a row). Give a short reason.",
+        "parameters": {"type": "object", "required": ["reason"], "properties": {
+            "reason": {"type": "string",
+                       "description": "Short reason, e.g. 'unclear pickup time'."}}},
     },
     {
-        "type": "function",
-        "function": {
-            "name": "confirm_order",
-            "description": "Lock the order after reading it back and the caller agreed. "
-                           "No changes possible after this.",
-            "parameters": {"type": "object", "properties": {}},
-        },
+        "name": "confirm_order",
+        "description": "Lock the order - no changes after this. Requires "
+                       "items, a pickup time, AND a read_order after the last "
+                       "change (if the last read is stale, this returns an "
+                       "error: call read_order first). Only call after the "
+                       "caller agreed to the read-back.",
+        "parameters": {"type": "object", "properties": {}},
     },
 ]
+
+TOOLS_SPEC = [{"type": "function",
+               "function": {"name": r["name"],
+                            "description": r["description"],
+                            "parameters": r["parameters"]}}
+              for r in TOOL_REGISTRY]
+
+MUTATING_TOOLS = {"add_item", "update_item", "remove_item", "replace_item",
+                  "set_pickup_time"}
 
 
 class ToolBox:
@@ -172,6 +142,8 @@ class ToolBox:
         self.searcher = searcher
         self.store = store   # optional OrderStore: confirmed orders get persisted
         self.frustration_events: list[str] = []   # evidence for evaluation (step 12)
+        self.slow_mode = False          # set by note_frustration: code-owned state
+        self._last_read_state = None    # snapshot at the last read_order call
         self.handlers: dict[str, Callable[[dict], str]] = {
             "search_menu": self._search_menu,
             "add_item": self._add_item,
@@ -195,7 +167,7 @@ class ToolBox:
         if not isinstance(args, dict):
             return "ERROR: tool arguments must be an object."
         try:
-            return tool(args)
+            result = tool(args)
         except KeyError as e:
             return (f"ERROR: missing argument {e}. Ask the caller if unclear, "
                     f"or call the tool again with the required fields.")
@@ -205,6 +177,18 @@ class ToolBox:
         except Exception as e:   # noqa: BLE001 - a tool must never crash a call
             return (f"ERROR: internal failure in {name} ({type(e).__name__}). "
                     f"Tell the caller to hold and try again.")
+        # CODE GATES (formerly prompt hopes):
+        if name in MUTATING_TOOLS:
+            self._last_read_state = None     # any change makes reads stale
+        elif name == "read_order":
+            self._last_read_state = self._order_state()
+        return result
+
+    def _order_state(self):
+        """Comparable snapshot of everything a read-back must reflect."""
+        return ([(l.line_id, l.menu_id, l.quantity, tuple(l.options),
+                  l.unit_price) for l in self.order.lines],
+                self.order.pickup_time, self.order.total)
 
     @staticmethod
     def _as_int(value, field: str) -> int:
@@ -358,13 +342,20 @@ class ToolBox:
         """Evidence only: counts struggles so evaluation can measure them.
         Never changes order state; the MODE change is the LLM's job (prompt rule 13)."""
         self.frustration_events.append(args.get("reason", "unspecified"))
-        return (f"Acknowledged (frustration event {len(self.frustration_events)}). "
-                f"Continue in slow mode: short sentences, one item and one question at a time.")
+        self.slow_mode = True            # mode is CURRENT STATE, not memory
+        return ("Acknowledged. Continue in slow mode: short sentences, "
+                "one item and one question at a time.")
 
     def _confirm_order(self, args: dict) -> str:
-        # ATOMIC with the save: if persistence fails, the lock is REVERTED
-        # (review bug 1). A caller told 'confirmed' must always have a DB row,
-        # and a failed save must leave the call retryable.
+        # GATE 1 (rule 5, enforced in code): confirm needs a read_order that
+        # reflects the CURRENT order. If anything changed since the last read,
+        # the model must read again - no confirming from memory, ever.
+        if self._last_read_state != self._order_state():
+            raise ValueError("the order changed since the last read_order "
+                             "(or was never read): call read_order first, "
+                             "read it to the caller, then confirm")
+        # GATE 2 + ATOMIC persistence (review bug 1): if the save fails, the
+        # lock is REVERTED. A caller told 'confirmed' must have a DB row.
         from datetime import datetime
         if self.store is not None:
             try:
