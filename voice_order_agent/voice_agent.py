@@ -37,85 +37,51 @@ def context_bias_words() -> list[str]:
     return words  # 30 items -> ~60 words, well under the 100 limit
 
 
-def make_tools(box: ToolBox):
-    """Wrap our ToolBox in LiveKit function_tools. Each docstring is what
-    the LLM reads (same text as our step-4 TOOLS_SPEC descriptions)."""
+def make_tools(box: ToolBox, slow_relay=None) -> list:
+    """Build the LiveKit tools DIRECTLY from TOOL_REGISTRY via raw_schema:
+    one schema, two runtimes, zero drift BY CONSTRUCTION. search_menu goes
+    through a thread (the embedding call is network I/O; running it on the
+    audio loop froze handling ~1s per search, seen in step 6 logs)."""
+    from .tools import TOOL_REGISTRY
 
-    @function_tool
-    async def search_menu(context: RunContext, query: str) -> str:
-        """Search the menu by what the caller said. Use when they ask about
-        items, prices, ingredients, or when a dish name is unclear."""
-        # to_thread: the embedding API call is network I/O. Running it on the
-        # event loop froze audio handling ~1s per search (seen in step 6 logs).
-        return await asyncio.to_thread(box.execute, "search_menu", {"query": query})
+    def _build(reg: dict):
+        schema = {"name": reg["name"], "description": reg["description"],
+                  "parameters": reg["parameters"]}
+        name = reg["name"]
 
-    @function_tool
-    async def filter_menu(context: RunContext, no_onions: bool = False,
-                          veg_only: bool = False, max_spicy: int | None = None) -> str:
-        """Filter the WHOLE menu by exact fields. Use for 'anything without
-        onions?', 'what is vegetarian?', 'nothing spicy'."""
-        return box.execute("filter_menu", {
-            "no_onions": no_onions, "veg_only": veg_only, "max_spicy": max_spicy})
+        @function_tool(raw_schema=schema)
+        async def _tool(context: RunContext, **kwargs) -> str:
+            args = {k: v for k, v in kwargs.items() if v is not None}
+            if name == "search_menu":
+                return await asyncio.to_thread(box.execute, name, args)
+            result = box.execute(name, args)
+            if name == "note_frustration" and box.slow_mode and slow_relay is not None:
+                # slow mode is CODE STATE: flip the live instructions too, so
+                # pruning can never make the model forget rule 13.
+                await slow_relay.engage()
+            return result
 
-    @function_tool
-    async def replace_item(context: RunContext, line_id: int, new_menu_id: str,
-                           quantity: int | None = None,
-                           options: list[str] | None = None) -> str:
-        """Swap an existing order line for a DIFFERENT dish (menu_id changes):
-        'change the sandwiches to deviled chicken'. Same-dish edits use update_item."""
-        return box.execute("replace_item", {
-            "line_id": line_id, "new_menu_id": new_menu_id,
-            "quantity": quantity, "options": options})
+        return _tool
 
-    @function_tool
-    async def read_order(context: RunContext) -> str:
-        """Read the current order state: every line, quantity, options and total.
-        ALWAYS call before reading the order back to the caller."""
-        return box.execute("read_order", {})
+    return [_build(reg) for reg in TOOL_REGISTRY]
 
-    @function_tool
-    async def add_item(context: RunContext, menu_id: str,
-                       quantity: int = 1, options: list[str] | None = None) -> str:
-        """Add a menu item to the order. Use only menu ids from search_menu
-        results or that the caller confirmed."""
-        return box.execute("add_item", {"menu_id": menu_id, "quantity": quantity,
-                                         "options": options or []})
 
-    @function_tool
-    async def update_item(context: RunContext, line_id: int,
-                         quantity: int | None = None,
-                         add_options: list[str] | None = None) -> str:
-        """Change the quantity or add options on an existing order line."""
-        return box.execute("update_item", {"line_id": line_id, "quantity": quantity,
-                                           "add_options": add_options})
 
-    @function_tool
-    async def remove_item(context: RunContext, line_id: int) -> str:
-        """Remove an order line entirely."""
-        return box.execute("remove_item", {"line_id": line_id})
 
-    @function_tool
-    async def set_pickup_time(context: RunContext, time: str) -> str:
-        """Set when the caller will pick up. Normalize what they said into
-        clock time, e.g. '6:30 PM' or '18:30'. Call before confirm_order."""
-        return box.execute("set_pickup_time", {"time": time})
+class SlowModeRelay:
+    """note_frustration -> agent.update_instructions(SYSTEM_PROMPT + MODE).
+    Lives outside make_tools because Agent is constructed after its tools."""
 
-    @function_tool
-    async def note_frustration(context: RunContext, reason: str) -> str:
-        """Call ONCE when you detect the caller struggling ('what?', 'repeat',
-        asks to slow down, corrects you twice). Give a short reason. After this,
-        continue in slow step-by-step mode for the rest of the call."""
-        return box.execute("note_frustration", {"reason": reason})
+    def __init__(self) -> None:
+        self.agent = None
+        self._engaged = False
 
-    @function_tool
-    async def confirm_order(context: RunContext) -> str:
-        """Lock the order. Requires items AND a pickup time. Only call after
-        reading the order back and the caller agreed."""
-        return box.execute("confirm_order", {})
-
-    return [search_menu, filter_menu, add_item, update_item, remove_item,
-            replace_item, read_order, set_pickup_time, note_frustration,
-            confirm_order]
+    async def engage(self) -> None:
+        if self.agent is None or self._engaged:
+            return
+        self._engaged = True
+        from .agent import SYSTEM_PROMPT, SLOW_MODE_SUFFIX
+        await self.agent.update_instructions(SYSTEM_PROMPT + SLOW_MODE_SUFFIX)
 
 
 def warm_audio_resamplers() -> None:
@@ -148,6 +114,7 @@ async def entrypoint(ctx: JobContext) -> None:
     store = OrderStore()                    # shared: persists orders + metrics
     box = ToolBox(order, MenuSearch(settings), store=store)
 
+    slow_relay = SlowModeRelay()
     session = AgentSession(
         stt=mistralai.STT(
             model=STT_MODEL,
@@ -159,8 +126,9 @@ async def entrypoint(ctx: JobContext) -> None:
     )
     agent = Agent(
         instructions=SYSTEM_PROMPT,
-        tools=make_tools(box),
+        tools=make_tools(box, slow_relay=slow_relay),
     )
+    slow_relay.agent = agent   # note_frustration can now flip instructions live
 
     # -- Step 11: latency logging -------------------------------------------
     # Every metrics event LiveKit emits goes to SQLite. Off the audio loop

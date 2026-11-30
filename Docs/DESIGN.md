@@ -515,6 +515,27 @@ turn-detector-v1 + preemptive generation active via LiveKit Cloud; the reviewer
 read code, not runtime. Local plugins remain an EXPERIMENT to try (with
 before/after numbers), not a missing basic.
 
+## 5l. Review batch 2: one tool registry + code gates
+
+**Registry (the review's biggest architecture point):** the 100% eval was
+measured on TOOLS_SPEC, but callers reached the agent through LiveKit
+docstrings - two schemas, unavoidable drift. Fix went further than the
+review asked: voice tools are now built FROM the registry via
+function_tool(raw_schema=...), so both runtimes share ONE schema by
+construction (verified against the installed livekit API first, per
+lesson #1). Drift test pins it; hand-written wrappers would now fail tests.
+
+**Code gates (prompt hopes -> data-layer guarantees):**
+- confirm_order requires a read_order that reflects the CURRENT order:
+  any mutation invalidates the last read (MUTATING_TOOLS); stale/missing read
+  = business error, confirm refused. Rule 5 is finally enforced in code.
+- slow_mode: note_frustration sets ToolBox.slow_mode (code state pruning
+  can't erase) AND engages SlowModeRelay -> agent.update_instructions(
+  SYSTEM_PROMPT + SLOW_MODE_SUFFIX) live in the call (update_instructions
+  verified in installed livekit). The model can't forget rule 13 anymore.
+- text agent model from settings.fast_model (was hardcoded; the unused
+  setting was review evidence).
+
 ## 6. Track record of lessons that generalise
 
 1. Verify library APIs against the installed version, never from memory (mistralai import

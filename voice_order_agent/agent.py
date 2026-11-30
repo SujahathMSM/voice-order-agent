@@ -78,12 +78,22 @@ RULES (follow exactly):
     at the counter.
 """
 
+SLOW_MODE_SUFFIX = """
+
+CURRENT MODE: SLOW STEP-BY-STEP MODE (this rider overrides the base rules for
+the rest of the call; never switch back to fast mode). Very short sentences.
+ONE item per sentence. Confirm each item before continuing ("Two chicken
+kottu. Okay?"). ONE question at a time, never stacked. Repeat the total slowly
+at the end. Listen fully before answering.
+"""
+
 
 class OrderAgent:
     """One order, one conversation. The same brain will run inside LiveKit in step 5."""
 
     def __init__(self, settings: Settings, store=None) -> None:
         self.client = Mistral(api_key=settings.mistral_api_key)
+        self.settings = settings
         self.order = Order()
         if store is None:
             store = OrderStore()
@@ -122,7 +132,7 @@ class OrderAgent:
         self.messages = new_messages
         for _ in range(MAX_TOOL_ROUNDS):
             response = self.client.chat.complete(
-                model="mistral-small-latest",
+                model=self.settings.fast_model,
                 messages=self.messages,
                 tools=TOOLS_SPEC,
             )

@@ -32,6 +32,7 @@ def test_edit_after_confirm_is_text_not_crash():
     box, _ = make_box()
     box.execute("add_item", {"menu_id": "roll-fish"})
     box.execute("set_pickup_time", {"time": "18:30"})   # gate: no lock without it
+    box.execute("read_order", {})    # confirm gate: fresh read required
     box.execute("confirm_order", {})
     result = box.execute("update_item", {"line_id": 1, "quantity": 5})
     assert result.startswith("ERROR: Order is confirmed")
@@ -83,6 +84,7 @@ def test_confirm_blocks_without_pickup_time():
     assert result.startswith("ERROR:")           # tools catch, text not crash
     assert order.status == "open"                # gate refused: nothing locked
     box.execute("set_pickup_time", {"time": "6:30 pm"})
+    box.execute("read_order", {})     # fresh read after the last change
     result = box.execute("confirm_order", {})
     assert result.startswith("CONFIRMED:") and "Pickup at 18:30" in result
 
